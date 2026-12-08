@@ -1409,6 +1409,16 @@ impl LnRgbBtcLnBackend {
         fee_rate_sat_vb: u64,
         input_outpoints: &str,
     ) -> Result<serde_json::Value> {
+        self.transfer_l1_batch_with_inputs_fee_limit_json(outputs, fee_rate_sat_vb, input_outpoints, None)
+    }
+
+    pub fn transfer_l1_batch_with_inputs_fee_limit_json(
+        &self,
+        outputs: &str,
+        fee_rate_sat_vb: u64,
+        input_outpoints: &str,
+        max_fee_sats: Option<u64>,
+    ) -> Result<serde_json::Value> {
         withdrawal_attempt::run(|attempt| {
         let requested = input_outpoints.trim();
         ensure!(
@@ -1522,7 +1532,12 @@ impl LnRgbBtcLnBackend {
                 .iter()
                 .map(|output| output.value.to_sat())
                 .sum::<u64>();
-            let fee_sats = selected_sats.saturating_sub(output_sats);
+            let fee_sats = match max_fee_sats {
+                Some(cap) => crate::btc_withdrawal_fee::enforce(&tx, cap, |_, outpoint| {
+                    available.get(&outpoint).copied().context("BTC_WITHDRAWAL_PREVOUT_NOT_FOUND")
+                })?,
+                None => selected_sats.saturating_sub(output_sats),
+            };
             let chain_source =
                 ChainSource::from_esplora_or_default(self.config.network, Some(&esplora))?;
             let txid = self.broadcast_l1_withdrawal_tracked(&mut local, &chain_source, &tx, attempt)?;

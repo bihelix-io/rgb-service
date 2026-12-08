@@ -947,6 +947,13 @@ fn register_btc_module(vm: &Vm) -> Result<()> {
     )?;
     jit.add_native_module_ptr(
         "btc",
+        "check_withdrawal_psbt_fee",
+        &[Type::Str, Type::U64],
+        Type::Any,
+        btc_check_withdrawal_psbt_fee as *const u8,
+    )?;
+    jit.add_native_module_ptr(
+        "btc",
         "broadcast_psbt_outputs_checked",
         &[Type::Str, Type::Str],
         Type::Any,
@@ -1248,6 +1255,13 @@ fn register_ln_rgb_module(vm: &Vm) -> Result<()> {
         &[Type::Str, Type::U64, Type::Str],
         Type::Any,
         ln_rgb_transfer_batch_with_inputs as *const u8,
+    )?;
+    jit.add_native_module_ptr(
+        "ln_rgb",
+        "transfer_batch_with_inputs_capped",
+        &[Type::Str, Type::U64, Type::Str, Type::U64],
+        Type::Any,
+        ln_rgb_transfer_batch_with_inputs_capped as *const u8,
     )?;
     jit.add_native_module_ptr(
         "ln_rgb",
@@ -2726,6 +2740,47 @@ fn finalize_psbt_for_broadcast(mut psbt: Psbt) -> Result<(Psbt, Value)> {
         log_btc_broadcast_event("psbt_finalize", report.clone());
     }
     Ok((psbt, report))
+}
+
+extern "C" fn btc_check_withdrawal_psbt_fee(input: *const Dynamic, max_fee_sats: u64) -> *const Dynamic {
+    native_string_dynamic_result(input, |signed_psbt| {
+        let psbt = Psbt::from_str(signed_psbt.trim()).context("BTC_WITHDRAWAL_INVALID_PSBT")?;
+        let mut parents = BTreeMap::new();
+        let fee_sats = crate::btc_withdrawal_fee::enforce(&psbt.unsigned_tx, max_fee_sats, |index, prevout| {
+            if let Some(parent) = &psbt.inputs[index].non_witness_utxo {
+                return crate::btc_withdrawal_fee::verified_input_value(parent, prevout);
+            }
+            let parent = match parents.entry(prevout.txid) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(btc_withdrawal_parent_transaction(prevout.txid)?)
+                }
+            };
+            crate::btc_withdrawal_fee::verified_input_value(parent, prevout)
+        })?;
+        Ok(ok(json!({"fee_sats": fee_sats})))
+    })
+}
+
+fn btc_withdrawal_parent_transaction(txid: bitcoin::Txid) -> Result<Transaction> {
+    for source in btc_esplora_urls() {
+        let base = source.trim_end_matches('/');
+        let raw = if is_electrum_chain_source(base) {
+            electrum_rpc(base, "blockchain.transaction.get", json!([txid.to_string()]))
+                .and_then(|response| response.as_str().map(str::to_owned).context("missing transaction hex"))
+        } else {
+            esplora_get_text(&format!("{base}/tx/{txid}/hex"), "text/plain")
+        };
+        if let Ok(transaction) = raw
+            .and_then(|hex| hex_to_bytes(hex.trim()))
+            .and_then(|bytes| encode::deserialize::<Transaction>(&bytes).context("decode parent transaction"))
+        {
+            if transaction.compute_txid() == txid {
+                return Ok(transaction);
+            }
+        }
+    }
+    bail!("BTC_WITHDRAWAL_PREVOUT_UNAVAILABLE")
 }
 
 extern "C" fn btc_broadcast_psbt_outputs_checked(
@@ -5662,6 +5717,29 @@ extern "C" fn ln_rgb_transfer_batch_with_inputs(
             outputs.as_str(),
             fee_rate_sat_vb,
             input_outpoints.as_str(),
+        )
+    })
+}
+
+extern "C" fn ln_rgb_transfer_batch_with_inputs_capped(
+    outputs: *const Dynamic,
+    fee_rate_sat_vb: u64,
+    input_outpoints: *const Dynamic,
+    max_fee_sats: u64,
+) -> *const Dynamic {
+    let outputs = unsafe { &*outputs };
+    let input_outpoints = unsafe { &*input_outpoints };
+    native_withdrawal_result(|| {
+        let node = crate::ln_rgb_btc_ln_backend::withdrawal_attempt::run(|_| {
+            ensure!(outputs.is_str(), "outputs must be string");
+            ensure!(input_outpoints.is_str(), "input_outpoints must be string");
+            running_ln_node()
+        })?;
+        node.transfer_l1_batch_with_inputs_fee_limit_json(
+            outputs.as_str(),
+            fee_rate_sat_vb,
+            input_outpoints.as_str(),
+            Some(max_fee_sats),
         )
     })
 }
