@@ -980,6 +980,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = env::args().collect::<Vec<_>>();
     if args
         .get(1)
+        .is_some_and(|arg| arg == "import-legacy-outgoing-pending")
+    {
+        const USAGE: &str = "usage: rgb-service import-legacy-outgoing-pending <config.toml> [--apply] <verified-broadcast-txid>...";
+        let config_path = args.get(2).ok_or(USAGE)?;
+        let apply = args.get(3).is_some_and(|arg| arg == "--apply");
+        let txids = args.get(if apply { 4 } else { 3 }..).ok_or(USAGE)?;
+        if txids.is_empty() {
+            return Err(USAGE.into());
+        }
+        let txids = txids
+            .iter()
+            .map(|arg| arg.parse())
+            .collect::<Result<BTreeSet<Txid>, _>>()?;
+        let service = LocalDaemonService::new(load_config(config_path)?).await?;
+        legacy::outgoing::import_pending(&service, txids, apply)?;
+        return Ok(());
+    }
+    if args
+        .get(1)
         .is_some_and(|arg| arg == "import-wallet-v2-stake-redeems")
     {
         let config_path = args.get(2).ok_or(stake_import::usage())?;

@@ -42,6 +42,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{LegacyConfig, LocalDaemonService, PreparedTransferRecipient, StakeRedeemRecord};
 
+pub(crate) mod outgoing;
+
 const LEGACY_BDK_MAGIC: &[u8] = b"RgbDaemonLegacyBdk";
 const BDK_FILE: &str = "bdk_wallet";
 const DEFAULT_RGB_DUST_SATS: u64 = 1000;
@@ -59,6 +61,7 @@ pub(crate) fn router(service: Arc<LocalDaemonService>, config: LegacyConfig) -> 
         .route("/asset/list", get(asset_list))
         .route("/asset", get(query_asset))
         .route("/utxo", get(utxo))
+        .route("/status", get(outgoing::status))
         .route("/asset/internal/issue", post(issue_asset))
         .route("/estimate/gas", get(estimate_gas))
         .route("/get_fee", get(get_mempool_info))
@@ -1799,6 +1802,7 @@ async fn transfer_psbt(
         sync_legacy_wallet(&state.service, &state.config, &mut wallet)?;
         let psbt = build_legacy_btc_only_psbt(&state, &account_ids, &mut wallet, &req)?;
         wallet.persist()?;
+        outgoing::remember_prepared(&state.service, psbt.unsigned_tx.compute_txid(), &account_id)?;
         return Ok(Json(TransferPsbtResp {
             psbt: psbt.to_string(),
         }));
@@ -1955,6 +1959,7 @@ async fn transfer_psbt(
         .logger()
         .info(format!("legacy prepared transfer stored account_id={transfer_account_id} (desc_account_id={account_id}) transfer_id={transfer_id}"));
     wallet.persist()?;
+    outgoing::remember_prepared(&state.service, prepared.psbt.unsigned_tx.compute_txid(), &account_id)?;
     Ok(Json(TransferPsbtResp {
         psbt: prepared.psbt.to_string(),
     }))
@@ -2360,12 +2365,18 @@ async fn transfer_callback(
             );
         }
     };
-    let txid = tx.compute_txid().to_string();
+    let signed_txid = tx.compute_txid();
+    let txid = signed_txid.to_string();
+    let unsigned_txid = outgoing::unsigned_txid(&tx);
+    let prepared_sender = outgoing::prepared_sender(&state.service, unsigned_txid)?;
 
     let has_transfer_id_field = req.transfer_id.is_some();
     let has_desc = req.desc.is_some();
     let request_desc = req.desc.clone();
-    let transfer_id = req.transfer_id.unwrap_or_else(|| txid.clone());
+    let transfer_id = req.transfer_id.unwrap_or_else(|| match prepared_sender {
+        Some(_) => unsigned_txid.to_string(),
+        None => txid.clone(),
+    });
     let desc_account_id = req.desc.as_deref().map(legacy_account_id);
     state.service.logger().info(format!(
         "legacy transfer callback txid={txid} transfer_id={transfer_id} has_desc={has_desc} has_transfer_id_field={has_transfer_id_field}"
@@ -2374,6 +2385,13 @@ async fn transfer_callback(
         .service
         .legacy_find_prepared_transfer_account_id(&transfer_id)?;
     let account_id = prepared_account_id.clone().or(desc_account_id);
+    let senders = match &prepared_sender {
+        Some(sender) => BTreeSet::from([sender.clone()]),
+        None => outgoing::registered_input_senders(&state.service, &tx)?,
+    };
+    let watch_script = (!senders.is_empty())
+        .then(|| outgoing::watch_script(&tx))
+        .transpose()?;
     // RGB commit first: stage the fascia/consignment into stock so that RGB
     // state is persisted before we attempt broadcast. If broadcast fails the
     // RGB transition is already recorded and the tx can be re-broadcast later.
@@ -2411,6 +2429,9 @@ async fn transfer_callback(
     }
     // Broadcast the signed transaction via the configured chain backend.
     broadcast_legacy_tx(&state.service, &tx, &txid)?;
+    if let Some(script) = watch_script {
+        outgoing::record_pending(&state.service, &senders, signed_txid, script)?;
+    }
     let wallet_desc = match request_desc {
         Some(desc) => Some(desc),
         None => match account_id.as_deref() {

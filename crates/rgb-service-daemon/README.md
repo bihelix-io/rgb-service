@@ -310,6 +310,7 @@ PUT  /account/create
 GET  /asset/list
 GET  /asset
 GET  /utxo
+GET  /status?addr=<registered-bitcoin-address>
 POST /asset/internal/issue
 GET  /estimate/gas
 GET  /get_fee
@@ -340,6 +341,29 @@ The legacy `/transfer/psbt` route opens a watch-only descriptor wallet, syncs
 with Esplora, builds the BTC PSBT with BDK, selects required RGB UTXOs from the
 daemon stock, writes the RGB commitment, and returns the unsigned PSBT for
 external signing. The daemon still does not hold BTC private keys.
+
+`GET /status?addr=...` (public legacy route `/v3/status`) returns
+`{"wait_confirm":true}` when the registered descriptor wallet has a legacy
+outgoing BTC or RGB transfer that the daemon successfully broadcast but has not
+observed confirmed. It does not count unsigned PSBTs, incoming transfers, or RGB
+state staged before a failed broadcast. Chain errors are returned to the caller.
+Confirmation is reconciled on status reads against the configured chain source.
+
+On upgrade, reconcile pre-upgrade successful broadcasts before enabling traffic
+to `/status`. Collect the still-unconfirmed transaction IDs from the old pending
+transfer list or verified daemon broadcast logs and recheck them at cutover. With
+the daemon stopped, run the command below against the existing configuration:
+
+```sh
+rgb-service import-legacy-outgoing-pending config.toml TXID ...
+rgb-service import-legacy-outgoing-pending config.toml --apply TXID ...
+```
+
+The first invocation checks the transactions without writing transfer records;
+the second persists the entries in the independent `legacy_outgoing_transfers`
+keyspace. Both resolve the registered sender from the spent BTC outputs, skip
+confirmed transfers, and fail on chain or mapping errors. Neither broadcasts a
+transaction or changes the format of existing wallet or RGB data.
 
 Legacy RGB RNA fee collection is implemented but disabled by default. When
 `[legacy].rgb_fee_enabled = true`, `/transfer/psbt` appends a dust output to
