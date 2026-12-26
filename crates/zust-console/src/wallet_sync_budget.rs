@@ -21,10 +21,14 @@ pub(crate) struct WalletOperationBudget {
 
 impl WalletOperationBudget {
     pub(crate) fn enter(duration: Duration) -> Self {
-        let deadline = rpc_deadline(duration);
-        let previous = ACTIVE.with(|slot| slot.replace(Some(State {
-            deadline, headers: HashMap::new(),
-        })));
+        Self::enter_until(Instant::now() + duration)
+    }
+
+    pub(crate) fn enter_until(deadline: Instant) -> Self {
+        let previous = ACTIVE.with(|slot| {
+            let deadline = slot.borrow().as_ref().map_or(deadline, |state| deadline.min(state.deadline));
+            slot.replace(Some(State { deadline, headers: HashMap::new() }))
+        });
         Self { previous, _not_send: PhantomData }
     }
 }

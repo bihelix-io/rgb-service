@@ -12,6 +12,8 @@ struct Node {
     limit: Arc<AtomicUsize>,
     header_time: Arc<AtomicUsize>,
     header_delay_ms: Arc<AtomicUsize>,
+    subscribe_delay_ms: Arc<AtomicUsize>,
+    peak_subscribes: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -29,9 +31,14 @@ impl Node {
         let header_override = header_time.clone();
         let header_delay_ms = Arc::new(AtomicUsize::new(0));
         let header_delay = header_delay_ms.clone();
+        let subscribe_delay_ms = Arc::new(AtomicUsize::new(0));
+        let peak_subscribes = Arc::new(AtomicUsize::new(0));
+        let subscribe_delay = subscribe_delay_ms.clone();
+        let peak = peak_subscribes.clone();
+        let active = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (data, recorded, failing, stopping) = (txs.clone(), calls.clone(), fail.clone(), stop.clone());
-        let join = std::thread::spawn(move || {
+        let join = std::thread::spawn(move || std::thread::scope(|scope| {
             while !stopping.load(Ordering::Relaxed) {
                 let (stream, _) = match listener.accept() {
                     Ok(pair) => pair,
@@ -43,65 +50,77 @@ impl Node {
                 stream.set_nonblocking(false).unwrap();
                 stream.set_nodelay(true).unwrap();
                 stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut subscribed = HashSet::new();
-                while !stopping.load(Ordering::Relaxed) {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => break,
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
-                        Err(_) => break,
-                        Ok(_) => (),
-                    }
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    let method = request["method"].as_str().unwrap();
-                    recorded.lock().unwrap().push(method.to_string());
-                    if method == "blockchain.block.header" {
-                        std::thread::sleep(Duration::from_millis(header_delay.load(Ordering::Relaxed) as u64));
-                    }
-                    let hash = request["params"][0].as_str().unwrap_or_default().to_owned();
-                    if method == "blockchain.scripthash.subscribe" { subscribed.insert(hash.clone()); }
-                    if method == "blockchain.scripthash.get_history" {
-                        assert!(subscribed.contains(&hash), "history queried without subscription on this connection");
-                    }
-                    if method == "blockchain.scripthash.unsubscribe" { subscribed.remove(&hash); }
-                    let txs = data.lock().unwrap();
+                let (limited, header_override, header_delay) = (limited.clone(), header_override.clone(), header_delay.clone());
+                let (data, recorded, failing, stopping) = (data.clone(), recorded.clone(), failing.clone(), stopping.clone());
+                let (subscribe_delay, peak, active) = (subscribe_delay.clone(), peak.clone(), active.clone());
+                scope.spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut subscribed = HashSet::new();
+                    while !stopping.load(Ordering::Relaxed) {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                            Err(_) => break,
+                            Ok(_) => (),
+                        }
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        let method = request["method"].as_str().unwrap();
+                        recorded.lock().unwrap().push(method.to_string());
+                        if method == "blockchain.block.header" {
+                            std::thread::sleep(Duration::from_millis(header_delay.load(Ordering::Relaxed) as u64));
+                        }
+                        let hash = request["params"][0].as_str().unwrap_or_default().to_owned();
+                        if method == "blockchain.scripthash.subscribe" {
+                            let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(concurrent, Ordering::Relaxed);
+                            let delay = subscribe_delay.load(Ordering::Relaxed);
+                            if delay != 0 { std::thread::sleep(Duration::from_millis(delay as u64)); }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            subscribed.insert(hash.clone());
+                        }
+                        if method == "blockchain.scripthash.get_history" {
+                            assert!(subscribed.contains(&hash), "history queried without subscription on this connection");
+                        }
+                        if method == "blockchain.scripthash.unsubscribe" { subscribed.remove(&hash); }
+                        let txs = data.lock().unwrap();
 
-                    let mut header = bdk_wallet::bitcoin::blockdata::constants::genesis_block(Network::Regtest).header;
-                    let override_time = header_override.load(Ordering::Relaxed);
-                    if override_time != 0 { header.time = override_time as u32; }
-                    let header = bytes_to_hex(&encode::serialize(&header));
-                    let result = match method {
-                        "blockchain.scripthash.subscribe" => if txs.is_empty() { Value::Null } else {
-                            json!(sha256::Hash::hash(txs.iter().map(|(tx, h)| format!("{}:{h}:", tx.compute_txid())).collect::<String>().as_bytes()).to_string())
-                        },
-                        "blockchain.scripthash.unsubscribe" => json!(true),
-                        "blockchain.scripthash.get_history" => json!(txs.iter().map(|(tx, height)| json!({"tx_hash":tx.compute_txid().to_string(), "height":height})).collect::<Vec<_>>()),
-                        "blockchain.scripthash.listunspent" => json!(txs.iter().map(|(tx, height)| json!({"tx_hash":tx.compute_txid().to_string(), "height":height, "tx_pos":0, "value":tx.output[0].value.to_sat()})).collect::<Vec<_>>()),
-                        "blockchain.transaction.get" => {
+                        let mut header = bdk_wallet::bitcoin::blockdata::constants::genesis_block(Network::Regtest).header;
+                        let override_time = header_override.load(Ordering::Relaxed);
+                        if override_time != 0 { header.time = override_time as u32; }
+                        let header = bytes_to_hex(&encode::serialize(&header));
+                        let result = match method {
+                            "blockchain.scripthash.subscribe" => if txs.is_empty() { Value::Null } else {
+                                json!(sha256::Hash::hash(txs.iter().map(|(tx, h)| format!("{}:{h}:", tx.compute_txid())).collect::<String>().as_bytes()).to_string())
+                            },
+                            "blockchain.scripthash.unsubscribe" => json!(true),
+                            "blockchain.scripthash.get_history" => json!(txs.iter().map(|(tx, height)| json!({"tx_hash":tx.compute_txid().to_string(), "height":height})).collect::<Vec<_>>()),
+                            "blockchain.scripthash.listunspent" => json!(txs.iter().map(|(tx, height)| json!({"tx_hash":tx.compute_txid().to_string(), "height":height, "tx_pos":0, "value":tx.output[0].value.to_sat()})).collect::<Vec<_>>()),
+                            "blockchain.transaction.get" => {
 
-                            let id = request["params"][0].as_str().unwrap();
-                            json!(bytes_to_hex(&encode::serialize(&txs.iter().find(|(tx, _)| tx.compute_txid().to_string() == id).unwrap().0)))
-                        },
-                        "blockchain.block.header" => json!(header),
-                        "blockchain.headers.subscribe" => json!({"height":200,"hex":header}),
-                        other => panic!("unexpected or mutating RPC: {other}"),
-                    };
-                    let mode = limited.load(Ordering::Relaxed);
-                    let response = if (mode == 2 && method == "blockchain.scripthash.subscribe")
-                        || (mode != 0 && method == "blockchain.scripthash.get_history") {
-                        json!({"id":request["id"],"error":{"code":-1,"message":"too many history entries"}})
-                    } else if mode == 3 && method == "blockchain.scripthash.listunspent" {
-                        json!({"id":request["id"],"result":{}})
-                    } else if failing.load(Ordering::Relaxed) && method == "blockchain.transaction.get" {
+                                let id = request["params"][0].as_str().unwrap();
+                                json!(bytes_to_hex(&encode::serialize(&txs.iter().find(|(tx, _)| tx.compute_txid().to_string() == id).unwrap().0)))
+                            },
+                            "blockchain.block.header" => json!(header),
+                            "blockchain.headers.subscribe" => json!({"height":200,"hex":header}),
+                            other => panic!("unexpected or mutating RPC: {other}"),
+                        };
+                        let mode = limited.load(Ordering::Relaxed);
+                        let response = if (mode == 2 && method == "blockchain.scripthash.subscribe")
+                            || (mode != 0 && method == "blockchain.scripthash.get_history") {
+                            json!({"id":request["id"],"error":{"code":-1,"message":"too many history entries"}})
+                        } else if mode == 3 && method == "blockchain.scripthash.listunspent" {
+                            json!({"id":request["id"],"result":{}})
+                        } else if failing.load(Ordering::Relaxed) && method == "blockchain.transaction.get" {
 
-                        json!({"id":request["id"],"error":{"code":-1,"message":"injected transaction read failure"}})
-                    } else { json!({"id":request["id"],"result":result}) };
-                    if writeln!(reader.get_mut(), "{response}").is_err() { break; }
-                }
+                            json!({"id":request["id"],"error":{"code":-1,"message":"injected transaction read failure"}})
+                        } else { json!({"id":request["id"],"result":result}) };
+                        if writeln!(reader.get_mut(), "{response}").is_err() { break; }
+                    }
+                });
             }
-        });
-        Self { config, txs, calls, fail, limit, header_time, header_delay_ms, stop, join: Some(join) }
+        }));
+        Self { config, txs, calls, fail, limit, header_time, header_delay_ms, subscribe_delay_ms, peak_subscribes, stop, join: Some(join) }
     }
     fn count(&self, method: &str) -> usize {
         self.calls.lock().unwrap().iter().filter(|m| m.as_str() == method).count()
@@ -354,10 +373,11 @@ fn cached_first_order_is_a_stable_permutation_not_a_changed_result_mapping() {
     let hashes = vec!["a".into(), "b".into(), "c".into(), "d".into()];
     cache.remember_history(("endpoint".into(), "c".into()), "one".into(), history_entries(1));
     cache.remember_history(("other".into(), "a".into()), "one".into(), history_entries(1));
-    let indices = ordered_script_indices("endpoint", &hashes, &cache);
-    assert_eq!(indices, vec![2, 0, 1, 3]);
+    let (retained, missing) = partition_script_indices("endpoint", &hashes, &cache);
+    assert_eq!(retained, vec![2]);
+    assert_eq!(missing, vec![0, 1, 3]);
     let mut restored = vec![String::new(); hashes.len()];
-    for i in indices { restored[i] = hashes[i].clone(); }
+    for i in retained.into_iter().chain(missing) { restored[i] = hashes[i].clone(); }
     assert_eq!(restored, hashes);
 }
 
@@ -380,6 +400,47 @@ fn production_script_working_set_is_retained_and_status_changes_are_refetched() 
     assert_eq!(node.count("blockchain.scripthash.get_history") - before, 1783);
     assert_eq!(node.count("blockchain.scripthash.subscribe"), node.count("blockchain.scripthash.unsubscribe"));
     assert_eq!(node.count("blockchain.transaction.broadcast"), 0);
+}
+
+#[test]
+fn production_size_cold_history_scan_uses_bounded_concurrent_reads() {
+    let fixture = Fixture::new();
+    let tx = fixture.tx(840_001, OutPoint { txid: Txid::from_str(&"ad".repeat(32)).unwrap(), vout: 0 });
+    let node = Node::new(vec![(tx, 1)]);
+    node.subscribe_delay_ms.store(1, Ordering::Relaxed);
+    let scripts = (0..3648u32).map(|i| ScriptBuf::from_bytes(i.to_le_bytes().to_vec())).collect::<Vec<_>>();
+    assert_eq!(scripts.len().div_ceil(HISTORY_BATCH), 57);
+    let result = histories(&node.config, &scripts).unwrap();
+    assert_eq!(result.len(), scripts.len());
+    assert!(result.iter().all(|history| history.complete && history.entries[0].height == 1));
+    assert_eq!(node.peak_subscribes.load(Ordering::Relaxed), HISTORY_PARALLELISM);
+    assert_eq!(node.count("blockchain.scripthash.subscribe"), scripts.len());
+    assert_eq!(node.count("blockchain.scripthash.get_history"), scripts.len());
+    assert_eq!(node.count("blockchain.scripthash.unsubscribe"), scripts.len());
+    assert_eq!(node.count("blockchain.transaction.broadcast"), 0);
+}
+
+#[test]
+fn parallel_history_workers_share_the_deadline_and_do_not_apply_partial_updates() {
+    let mut fixture = Fixture::new();
+    let tx = fixture.tx(850_001, OutPoint { txid: Txid::from_str(&"ae".repeat(32)).unwrap(), vout: 0 });
+    let id = tx.compute_txid();
+    let node = Node::new(vec![(tx, 1)]);
+    let wallet = &mut fixture.local.as_mut().unwrap().wallet;
+    wallet.reveal_addresses_to(KeychainKind::External, (HISTORY_BATCH * HISTORY_PARALLELISM) as u32).for_each(drop);
+    node.subscribe_delay_ms.store(30, Ordering::Relaxed);
+    let budget = sync_budget::WalletOperationBudget::enter(Duration::from_millis(250));
+    let error = fixture.run(&node).unwrap_err();
+    assert!(format!("{error:#}").contains("WALLET_OPERATION_DEADLINE_EXCEEDED"));
+    assert_eq!(node.peak_subscribes.load(Ordering::Relaxed), HISTORY_PARALLELISM);
+    assert!(fixture.local.as_ref().unwrap().wallet.tx_graph().get_tx(id).is_none());
+    assert!(!fixture.dir.join(BDK_SYNC_CACHE_FILE).exists());
+    assert_eq!(node.count("blockchain.transaction.get"), 0);
+    assert_eq!(node.count("blockchain.transaction.broadcast"), 0);
+    drop(budget);
+    node.subscribe_delay_ms.store(0, Ordering::Relaxed);
+    fixture.run(&node).unwrap();
+    assert!(fixture.local.as_ref().unwrap().wallet.tx_graph().get_tx(id).is_some());
 }
 
 #[test]

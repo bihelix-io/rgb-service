@@ -9,6 +9,7 @@ const BATCH: usize = 16;
 // history subscriptions and fixed-size 80-byte headers. Keep a finite working
 // set large enough for the production wallet without lifting the entry budget.
 const HISTORY_BATCH: usize = 64;
+const HISTORY_PARALLELISM: usize = 3;
 const HEADER_BATCH: usize = 64;
 const MAX_HISTORY_KEYS: usize = 4096;
 const MAX_HISTORY_ENTRIES: usize = 50_000;
@@ -138,10 +139,8 @@ impl Drop for CacheReport {
 // A sequential scan larger than an LRU cache would otherwise evict its cached
 // tail before reaching it on every round. Check retained entries first, but put
 // results back in the original order so expected-txid eviction stays correct.
-fn ordered_script_indices(endpoint: &str, hashes: &[String], cache: &Cache) -> Vec<usize> {
-    let mut indices = (0..hashes.len()).collect::<Vec<_>>();
-    indices.sort_by_key(|i| !cache.histories.contains_key(&(endpoint.to_owned(), hashes[*i].clone())));
-    indices
+fn partition_script_indices(endpoint: &str, hashes: &[String], cache: &Cache) -> (Vec<usize>, Vec<usize>) {
+    (0..hashes.len()).partition(|&i| cache.histories.contains_key(&(endpoint.to_owned(), hashes[i].clone())))
 }
 
 fn stage(name: &str, started: Instant, items: usize) {
@@ -234,23 +233,14 @@ fn parse_unspent_history(value: &Value) -> Result<Arc<Vec<Entry>>> {
     Ok(Arc::new(entries.into_iter().map(|(txid, height)| Entry { txid, height }).collect()))
 }
 
-fn histories(config: &ElectrumConfig, scripts: &[ScriptBuf]) -> Result<Vec<History>> {
-    let started = Instant::now();
-    let mut results: Vec<Option<History>> = (0..scripts.len()).map(|_| None).collect();
+fn history_batch(config: &ElectrumConfig, hashes: &[&str]) -> Result<(Vec<History>, usize)> {
     let mut reused = 0usize;
-    let all_hashes = scripts.iter().map(electrum_script_hash_hex).collect::<Vec<_>>();
-    let indices = ordered_script_indices(&config.url, &all_hashes, &cache());
-    let total_batches = indices.len().div_ceil(HISTORY_BATCH);
-    for (batch_index, indices) in indices.chunks(HISTORY_BATCH).enumerate() {
-        let batch_started = Instant::now();
-        let reused_before = reused;
-        let hashes = indices.iter().map(|i| all_hashes[*i].clone()).collect::<Vec<_>>();
-        let group = crate::electrum_transport::with_read_session(&config.url, Duration::from_secs(5),
-            sync_budget::rpc_deadline(Duration::from_secs(35)), |session| {
+    let group = crate::electrum_transport::with_read_session(&config.url, Duration::from_secs(5),
+        sync_budget::rpc_deadline(Duration::from_secs(35)), |session| {
             let subscribe = hashes.iter().map(|hash|
                 ("blockchain.scripthash.subscribe".to_owned(), json!([hash]))).collect::<Vec<_>>();
             let statuses = session_batch(session, &subscribe)?;
-            let mut group: Vec<Option<History>> = (0..indices.len()).map(|_| None).collect();
+            let mut group: Vec<Option<History>> = (0..hashes.len()).map(|_| None).collect();
             let mut missing = Vec::new();
             let mut fallback = Vec::new();
             for (i, response) in statuses.into_iter().enumerate() {
@@ -262,14 +252,14 @@ fn histories(config: &ElectrumConfig, scripts: &[ScriptBuf]) -> Result<Vec<Histo
                     Err(error) => bail!("Electrum subscribe failed: {error}"),
                 };
                 if value.is_null() {
-                    cache().remove_history(&(config.url.clone(), hashes[i].clone()));
+                    cache().remove_history(&(config.url.clone(), hashes[i].to_owned()));
                     group[i] = Some(History { entries: Arc::new(Vec::new()), complete: true });
                     continue;
                 }
                 let status = value.as_str().context("invalid Electrum subscription status")?;
                 anyhow::ensure!(status.len() == 64 && status.bytes().all(|b| b.is_ascii_hexdigit()),
                     "invalid Electrum subscription digest");
-                let key = (config.url.clone(), hashes[i].clone());
+                let key = (config.url.clone(), hashes[i].to_owned());
                 let cached = cache().history(&key, status);
                 if let Some(entries) = cached {
                     reused += 1;
@@ -297,14 +287,14 @@ fn histories(config: &ElectrumConfig, scripts: &[ScriptBuf]) -> Result<Vec<Histo
                 tracing::warn!(stage = "history_limit_listunspent", scripts = fallback.len(),
                     "Electrum history exceeds server limit; unspent-only result is not complete history");
                 for fallback in fallback.chunks(BATCH) {
-                let calls = fallback.iter().map(|i|
-                    ("blockchain.scripthash.listunspent".to_owned(), json!([hashes[*i]]))).collect::<Vec<_>>();
-                for (i, response) in fallback.iter().zip(session_batch(session, &calls)?) {
-                    let value = response.map_err(|error| anyhow!("Electrum listunspent fallback failed: {error}"))?;
-                    group[*i] = Some(History { entries: parse_unspent_history(&value)?, complete: false });
-                    // Do not label an unspent-only snapshot as complete history.
-                    cache().remove_history(&(config.url.clone(), hashes[*i].clone()));
-                }
+                    let calls = fallback.iter().map(|i|
+                        ("blockchain.scripthash.listunspent".to_owned(), json!([hashes[*i]]))).collect::<Vec<_>>();
+                    for (i, response) in fallback.iter().zip(session_batch(session, &calls)?) {
+                        let value = response.map_err(|error| anyhow!("Electrum listunspent fallback failed: {error}"))?;
+                        group[*i] = Some(History { entries: parse_unspent_history(&value)?, complete: false });
+                        // Do not label an unspent-only snapshot as complete history.
+                        cache().remove_history(&(config.url.clone(), hashes[*i].to_owned()));
+                    }
                 }
             }
             let unsubscribe = hashes.iter().map(|hash|
@@ -315,13 +305,59 @@ fn histories(config: &ElectrumConfig, scripts: &[ScriptBuf]) -> Result<Vec<Histo
             }
             group.into_iter().map(|entries| entries.context("missing script history")).collect::<Result<Vec<_>>>()
         })?;
-        for (index, history) in indices.iter().zip(group) { results[*index] = Some(history); }
-        tracing::info!(stage = "history_batch_finished", scripts = indices.len(),
-            batch_index = batch_index + 1, total_batches,
-            cache_hits = reused - reused_before,
-            elapsed_ms = batch_started.elapsed().as_millis() as u64,
-            remaining_ms = ?sync_budget::remaining_ms(), "Electrum wallet incremental sync");
-        cache().report("history_batch_end", false, started);
+    Ok((group, reused))
+}
+
+fn histories(config: &ElectrumConfig, scripts: &[ScriptBuf]) -> Result<Vec<History>> {
+    let started = Instant::now();
+    let mut results: Vec<Option<History>> = (0..scripts.len()).map(|_| None).collect();
+    let mut reused = 0usize;
+    let hashes = scripts.iter().map(electrum_script_hash_hex).collect::<Vec<_>>();
+    let (retained, missing) = partition_script_indices(&config.url, &hashes, &cache());
+    let total_batches = retained.len().div_ceil(HISTORY_BATCH) + missing.len().div_ceil(HISTORY_BATCH);
+    let deadline = sync_budget::rpc_deadline(Duration::from_secs(120));
+    let mut completed_batches = 0;
+    // Complete cached work before starting cold batches that may evict it.
+    for indices in [&retained, &missing].into_iter().flat_map(|indices| {
+        indices.chunks(HISTORY_BATCH * HISTORY_PARALLELISM)
+    }) {
+        sync_budget::check()?;
+        let fetch = |offset: usize, batch: &[usize]| {
+            let _budget = sync_budget::WalletOperationBudget::enter_until(deadline);
+            sync_budget::check()?;
+            let batch_started = Instant::now();
+            let hashes = batch.iter().map(|&i| hashes[i].as_str()).collect::<Vec<_>>();
+            let result = history_batch(config, &hashes);
+            tracing::info!(stage = "history_batch_finished", scripts = batch.len(),
+                batch_index = completed_batches + offset + 1, total_batches,
+                ok = result.is_ok(), cache_hits = result.as_ref().map_or(0, |(_, hits)| *hits),
+                elapsed_ms = batch_started.elapsed().as_millis() as u64,
+                remaining_ms = ?sync_budget::remaining_ms(), "Electrum wallet incremental sync");
+            cache().report("history_batch_end", false, started);
+            result
+        };
+        let groups = if indices.len() <= HISTORY_BATCH {
+            vec![fetch(0, indices)?]
+        } else {
+            // Each batch leases its own read-only socket. Join every worker
+            // before using any result or returning an error to the wallet.
+            std::thread::scope(|scope| {
+                let fetch = &fetch;
+                let workers = indices.chunks(HISTORY_BATCH).enumerate().map(|(i, batch)| {
+                    scope.spawn(move || fetch(i, batch))
+                }).collect::<Vec<_>>();
+                workers.into_iter().map(|worker| worker.join()
+                    .unwrap_or_else(|_| Err(anyhow!("Electrum history worker panicked"))))
+                    .collect::<Vec<_>>()
+            }).into_iter().collect::<Result<Vec<_>>>()?
+        };
+        for (batch, (histories, hits)) in indices.chunks(HISTORY_BATCH).zip(groups) {
+            reused += hits;
+            for (&index, history) in batch.iter().zip(histories) {
+                results[index] = Some(history);
+            }
+        }
+        completed_batches += indices.len().div_ceil(HISTORY_BATCH);
     }
     tracing::info!(stage = "history_finished", scripts = scripts.len(), reused,
         elapsed_ms = started.elapsed().as_millis() as u64, remaining_ms = ?sync_budget::remaining_ms(),
